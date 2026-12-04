@@ -11,13 +11,19 @@ import (
 	"strings"
 )
 
+var sharedDirs = []string{"hooks", "skills", "agents", "plugins"}
+
 func buckets(cfg *config) error {
-	if _, err := hubScript(cfg, `mkdir -p "$HUBROOT/hooks" "$HUBROOT/skills" "$HUBROOT/plugins"`); err != nil {
+	mkdir := "mkdir -p"
+	for _, dir := range sharedDirs {
+		mkdir += ` "$HUBROOT/` + dir + `"`
+	}
+	if _, err := hubScript(cfg, mkdir); err != nil {
 		return err
 	}
 	base := []string{"--exclude=*.bak*", "--exclude=.DS_Store", "--exclude=statusline.sh"}
 	pluginEx := []string{"--exclude=installed_plugins.json", "--exclude=known_marketplaces.json"}
-	for _, bucket := range []string{"hooks", "skills", "plugins"} {
+	for _, bucket := range sharedDirs {
 		src := filepath.Join(cfg.LRoot, bucket)
 		if err := os.MkdirAll(src, 0o750); err != nil {
 			return err

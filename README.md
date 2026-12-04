@@ -39,7 +39,8 @@ interrupted run leaves nothing to clean up.
 
 The `.claude.json` per-project entries (trust, permissions, MCP servers,
 last session) move with their project. Prompt history merges as a union.
-Hooks, skills, and plugin files sync newest-per-file.
+Hooks, skills, agents, and plugin files sync newest-per-file; a file
+deleted on one machine comes back from the others.
 
 Each side stores a project in a real folder named by its own path: a pull
 lands under this machine's name (`-home-you-...` on Linux for a project the

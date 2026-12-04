@@ -409,6 +409,23 @@ checknot "no local-slug folder on the hub" test -e "$HUB/projects/$LPRE-projX"
 OUT="$(run_on "$TESTROOT/A" "$HUB" run 2>&1)"
 check "settles clean" grep -q 'plan: 0↑ 0↓ 0✗hub 0✗local' <<<"$OUT"
 
+# ══ T22: agents folder: newest per file, both ways, a local delete does not travel ══
+say "── T22 agents folder"
+mkdir -p "$TESTROOT/A/claude/agents" "$HUB/agents"
+echo localonly >"$TESTROOT/A/claude/agents/a1.md"
+echo v1 >"$TESTROOT/A/claude/agents/a2.md"
+touch -d '2026-08-01 10:00' "$TESTROOT/A/claude/agents/a2.md"
+echo v2 >"$HUB/agents/a2.md"
+touch -d '2026-08-02 10:00' "$HUB/agents/a2.md"
+echo hubonly >"$HUB/agents/a3.md"
+run_on "$TESTROOT/A" "$HUB" run >/dev/null 2>&1
+check "local-only agent reached the hub" grep -q localonly "$HUB/agents/a1.md"
+check "newer hub agent won" grep -q v2 "$TESTROOT/A/claude/agents/a2.md"
+check "hub-only agent filled" test -f "$TESTROOT/A/claude/agents/a3.md"
+rm "$TESTROOT/A/claude/agents/a1.md"
+run_on "$TESTROOT/A" "$HUB" run >/dev/null 2>&1
+check "agent deleted here comes back from the hub" test -f "$TESTROOT/A/claude/agents/a1.md"
+
 say ""
 say "════ RESULT: $PASS passed, $FAIL failed ════"
 say "(fixtures in $TESTROOT — removed on success)"
