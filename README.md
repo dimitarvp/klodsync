@@ -15,7 +15,8 @@ direction, no matter which machine starts the sync.
 
 ```
 klodsync status                per-project verdicts, changes nothing
-klodsync run [--dry-run]       sync both directions
+klodsync run [--dry-run]       sync both directions; a dry run lists every write a real run
+                               would make and ends with "writes on the hub: ..."
 klodsync adopt <project>       make a project from another machine resumable here
 klodsync localize [--dry-run]  move folders pulled by older versions under this machine's name
 
@@ -40,7 +41,11 @@ interrupted run leaves nothing to clean up.
 The `.claude.json` per-project entries (trust, permissions, MCP servers,
 last session) move with their project. Prompt history merges as a union.
 Hooks, skills, agents, and plugin files sync newest-per-file; a file
-deleted on one machine comes back from the others.
+deleted on one machine comes back from the others. The single files
+(`CLAUDE.md`, `settings.json`, `.credentials.json`, `pstack-models.md`) and
+the two plugin record files go whole to the side with the older copy; on a
+machine's first sync with a hub the hub's copy wins instead. The prompt
+history is written only on a side that lacks entries the other holds.
 
 Each side stores a project in a real folder named by its own path: a pull
 lands under this machine's name (`-home-you-...` on Linux for a project the
@@ -69,7 +74,7 @@ go install github.com/dimitarvp/klodsync@latest
 `go test ./...` covers the per-file decision engine and the transcript
 parsing edge cases (timestamp-less final lines, >64KB lines).
 
-`tests/gauntlet.sh` is the behavior suite: 98 checks across 21 scenarios
+`tests/gauntlet.sh` is the behavior suite: 160 checks across 27 scenarios
 (stale machines, divergence, deletions, adopt, localize, live sessions) run against
 synthetic machines in a temp dir — no ssh, no real `~/.claude`. It builds
 the current source by default; `CS=/path/to/tool` tests any other
