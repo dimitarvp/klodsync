@@ -8,7 +8,7 @@
 set -u
 if [[ -z "${CS:-}" ]]; then
 	REPO="$(cd "$(dirname "$0")/.." && pwd)"
-	BUILDDIR="$(mktemp -d /tmp/klodsync-build.XXXXXX)"
+	BUILDDIR="$(mktemp -d "${TMPDIR:-/tmp}/klodsync-build.XXXXXX")"
 	trap 'rm -rf "$BUILDDIR"' EXIT
 	(cd "$REPO" && go build -o "$BUILDDIR/klodsync" .) || {
 		echo "build failed" >&2
@@ -16,7 +16,7 @@ if [[ -z "${CS:-}" ]]; then
 	}
 	CS="$BUILDDIR/klodsync"
 fi
-TESTROOT="$(mktemp -d /tmp/cs-gauntlet.XXXXXX)"
+TESTROOT="$(mktemp -d "${TMPDIR:-/tmp}/cs-gauntlet.XXXXXX")"
 PASS=0 FAIL=0
 LHOME=/home/dimi HHOME=/Users/dimi
 LPRE=-home-dimi HPRE=-Users-dimi
@@ -425,6 +425,138 @@ check "hub-only agent filled" test -f "$TESTROOT/A/claude/agents/a3.md"
 rm "$TESTROOT/A/claude/agents/a1.md"
 run_on "$TESTROOT/A" "$HUB" run >/dev/null 2>&1
 check "agent deleted here comes back from the hub" test -f "$TESTROOT/A/claude/agents/a1.md"
+
+# ══ T23: the dry run previews every write of a real run and makes none ══
+say "── T23 dry run: the rest of a real run, counted, both sides untouched"
+fresh D
+HUB2="$TESTROOT/hub2"
+mkdir -p "$HUB2/projects"
+echo '{"oauthAccount":{"who":"hub2"},"userID":"u-hub2","projects":{}}' >"$HUB2.json"
+sess "$CR" "$LPRE-projD" 12121212-aaaa-4aaa-8aaa-121212121212 2026-09-01T10:00:00.000Z
+mkdir -p "$CR/hooks" "$CR/skills/s1" "$CR/agents" "$CR/plugins/p"
+echo h1 >"$CR/hooks/h1.sh"
+echo s1 >"$CR/skills/s1/SKILL.md"
+echo a1 >"$CR/plugins/p/a.txt"
+echo '{"model":"d1"}' >"$CR/settings.json"
+echo '# d1' >"$CR/CLAUDE.md"
+echo '{"claudeAiOauth":{"accessToken":"tok-D"}}' >"$CR/.credentials.json"
+echo '{"plugins":{"x":[{"installPath":"/home/dimi/claude-stub/plugins/cache/x"}]}}' >"$CR/plugins/installed_plugins.json"
+printf '%s\n' '{"display":"d-one","timestamp":1000,"project":"/home/dimi/projD"}' >"$CR/history.jsonl"
+run_on "$M" "$HUB2" run >/dev/null 2>&1 # settle: both sides equal, state written
+# the hub: a new hook, a newer skill, a newer CLAUDE.md and plugin record, one prompt
+echo h2 >"$HUB2/hooks/h2.sh"
+echo s1-hub >"$HUB2/skills/s1/SKILL.md"
+touch -d '2026-09-04 10:00' "$CR/skills/s1/SKILL.md"
+touch -d '2026-09-05 10:00' "$HUB2/skills/s1/SKILL.md"
+echo '# hub2' >"$HUB2/CLAUDE.md"
+touch -d '2026-09-01 10:00' "$CR/CLAUDE.md"
+touch -d '2026-09-06 10:00' "$HUB2/CLAUDE.md"
+echo '{"plugins":{"y":[{"installPath":"/Users/dimi/claude-stub/plugins/cache/y"}]}}' >"$HUB2/plugins/installed_plugins.json"
+touch -d '2026-09-01 10:00' "$CR/plugins/installed_plugins.json"
+touch -d '2026-09-06 10:00' "$HUB2/plugins/installed_plugins.json"
+printf '%s\n' '{"display":"h-one","timestamp":1500,"project":"/Users/dimi/projD"}' >>"$HUB2/history.jsonl"
+# both sides: one agent file, same time, different sizes: the downward step brings it
+echo short >"$CR/agents/tie.md"
+echo much-longer-text >"$HUB2/agents/tie.md"
+touch -d '2026-09-03 10:00' "$CR/agents/tie.md" "$HUB2/agents/tie.md"
+# here: a new session, a project entry, a changed and a new plugin file, newer settings, two prompts
+sess "$CR" "$LPRE-projD" 34343434-bbbb-4bbb-8bbb-343434343434 2026-09-02T10:00:00.000Z
+jq '.projects["/home/dimi/projD"] = {"allowedTools":["D"]}' "$CJ" >"$CJ.t" && mv "$CJ.t" "$CJ"
+echo a1-changed-here >"$CR/plugins/p/a.txt"
+touch -d '2026-09-01 10:00' "$HUB2/plugins/p/a.txt"
+touch -d '2026-09-06 10:00' "$CR/plugins/p/a.txt"
+echo b1 >"$CR/plugins/p/b.txt"
+echo '{"model":"d2"}' >"$CR/settings.json"
+touch -d '2026-09-01 10:00' "$HUB2/settings.json"
+touch -d '2026-09-06 10:00' "$CR/settings.json"
+printf '%s\n' '{"display":"d-two","timestamp":2000,"project":"/home/dimi/projD"}' \
+	'{"display":"d-three","timestamp":3000,"project":"/home/dimi/projD"}' >>"$CR/history.jsonl"
+D_PRE="$(treesum "$M")"
+H_PRE="$(treesum "$HUB2")"
+HJ_PRE="$(cksum <"$HUB2.json")"
+OUT="$(run_on "$M" "$HUB2" run --dry-run 2>&1)"
+check "plan line first" grep -qxF 'plan: 1↑ 0↓ 0✗hub 0✗local' <<<"$OUT"
+check "heading" grep -qxF 'the rest of a real run:' <<<"$OUT"
+check ".claude.json entry for the hub" grep -qxF '  .claude.json: 1 project entr(y/ies) would be updated on hub' <<<"$OUT"
+checknot "no .claude.json line for this side" grep -qF 'would be updated locally' <<<"$OUT"
+check "hooks: one new file down" grep -qxF '  hooks: ↓1 ↑0' <<<"$OUT"
+check "skills: the newer hub file down, the older one not up" grep -qxF '  skills: ↓1 ↑0' <<<"$OUT"
+check "agents: the file the downward step brings is not counted up" grep -qxF '  agents: ↓1 ↑0' <<<"$OUT"
+check "plugins: two files up, one of them replaces" grep -qxF '  plugins: ↓0 ↑2 (1 of them replace a file on the hub)' <<<"$OUT"
+check "plugins: the replaced file is named" grep -qxF '      p/a.txt' <<<"$OUT"
+check "CLAUDE.md comes down" grep -qxF '  CLAUDE.md: ← hub (newer there)' <<<"$OUT"
+check "settings.json goes up" grep -qxF '  settings.json: → hub (newer here)' <<<"$OUT"
+check "credentials same" grep -qxF '  .credentials.json: same on both' <<<"$OUT"
+check "pstack-models.md on neither side" grep -qxF '  pstack-models.md: missing on both' <<<"$OUT"
+check "installed_plugins.json comes down" grep -qxF '  plugins/installed_plugins.json: ← hub (newer there)' <<<"$OUT"
+check "known_marketplaces.json on neither side" grep -qxF '  plugins/known_marketplaces.json: missing on both' <<<"$OUT"
+check "history counts per side" grep -qxF '  history.jsonl: 2 entries only here, 1 only on the hub' <<<"$OUT"
+check "closing line names every hub write" grep -qxF 'writes on the hub: 1 project file(s) · .claude.json 1 project entr(y/ies) · plugins ↑2 (1 replace a file there) · settings.json · history.jsonl +2' <<<"$OUT"
+check "last line" test "$(tail -n 1 <<<"$OUT")" = '(dry-run: nothing changed)'
+check "dry run: local tree unchanged" test "$D_PRE" = "$(treesum "$M")"
+check "dry run: hub tree unchanged" test "$H_PRE" = "$(treesum "$HUB2")"
+check "dry run: hub .claude.json unchanged" test "$HJ_PRE" = "$(cksum <"$HUB2.json")"
+OUT="$(run_on "$M" "$HUB2" run 2>&1)"
+check "real run: the tie file stays the hub's on both sides" test "$(cat "$CR/agents/tie.md")" = much-longer-text -a "$(cat "$HUB2/agents/tie.md")" = much-longer-text
+check "real run: history line names both sides" grep -qxF '  history.jsonl: merged (4 entries; +1 here, +2 on the hub)' <<<"$OUT"
+
+# ══ T24: a workstation with nothing new writes nothing on the hub ══
+say "── T24 dry run on a stale workstation: writes on the hub: none"
+echo h3 >"$HUB2/hooks/h3.sh"
+printf '%s\n' '{"display":"h-two","timestamp":4000,"project":"/Users/dimi/projD"}' >>"$HUB2/history.jsonl"
+printf '%s\n' '{"type":"user","cwd":"/Users/dimi/projD","timestamp":"2026-09-07T10:00:00.000Z"}' \
+	>"$HUB2/projects/$HPRE-projD/56565656-cccc-4ccc-8ccc-565656565656.jsonl"
+OUT="$(run_on "$M" "$HUB2" run --dry-run 2>&1)"
+check "the new hub session comes down" grep -qxF 'plan: 0↑ 1↓ 0✗hub 0✗local' <<<"$OUT"
+check "its project entry would be updated here" grep -qxF '  .claude.json: 1 project entr(y/ies) would be updated locally' <<<"$OUT"
+check "the new hub hook comes down" grep -qxF '  hooks: ↓1 ↑0' <<<"$OUT"
+check "the new hub prompt comes down" grep -qxF '  history.jsonl: 0 entries only here, 1 only on the hub' <<<"$OUT"
+check "nothing goes up" grep -qxF 'writes on the hub: none' <<<"$OUT"
+
+# ══ T25: the history file is written only on the side that lacks entries ══
+say "── T25 history: the side that holds every entry keeps its file"
+touch -d '2026-01-01 10:00' "$HUB2/history.jsonl"
+HS_PRE="$(cksum <"$HUB2/history.jsonl") $(stat -c %Y "$HUB2/history.jsonl")"
+OUT="$(run_on "$M" "$HUB2" run 2>&1)"
+check "hub had everything: its file untouched (bytes, time)" test "$HS_PRE" = "$(cksum <"$HUB2/history.jsonl") $(stat -c %Y "$HUB2/history.jsonl")"
+check "this side got the missing entry" test "$(wc -l <"$CR/history.jsonl")" = 5
+check "line counts the entry here" grep -qxF '  history.jsonl: merged (5 entries; +1 here, +0 on the hub)' <<<"$OUT"
+printf '%s\n' '{"display":"d-four","timestamp":5000,"project":"/home/dimi/projD"}' >>"$CR/history.jsonl"
+touch -d '2026-01-01 10:00' "$CR/history.jsonl"
+LS_PRE="$(cksum <"$CR/history.jsonl") $(stat -c %Y "$CR/history.jsonl")"
+OUT="$(run_on "$M" "$HUB2" run 2>&1)"
+check "this side had everything: its file untouched (bytes, time)" test "$LS_PRE" = "$(cksum <"$CR/history.jsonl") $(stat -c %Y "$CR/history.jsonl")"
+check "the hub got the missing entry" test "$(wc -l <"$HUB2/history.jsonl")" = 6
+check "line counts the entry on the hub" grep -qxF '  history.jsonl: merged (6 entries; +0 here, +1 on the hub)' <<<"$OUT"
+OUT="$(run_on "$M" "$HUB2" run 2>&1)"
+checknot "settled: no history line" grep -qF 'history.jsonl' <<<"$OUT"
+
+# ══ T26: a dry run against missing shared folders creates none ══
+say "── T26 dry run: a shared folder or history file missing on either side reads as empty, nothing created"
+HUB4="$TESTROOT/hub4"
+mkdir -p "$HUB4/projects" "$HUB4/skills"
+echo '{"oauthAccount":{"who":"hub4"},"userID":"u-hub4","projects":{}}' >"$HUB4.json"
+echo k1 >"$HUB4/skills/k1.md"
+printf '%s\n' '{"display":"k","timestamp":1,"project":"/Users/dimi/k"}' >"$HUB4/history.jsonl"
+fresh E
+mkdir -p "$CR/hooks"
+echo e1 >"$CR/hooks/e1.sh"
+run_on "$M" "$HUB4" status >/dev/null 2>&1 # status creates the lock file a later run uses
+E_PRE="$(treesum "$M")"
+H_PRE="$(treesum "$HUB4")"
+OUT="$(run_on "$M" "$HUB4" run --dry-run 2>&1)"
+RC=$?
+check "dry run exits 0" test "$RC" = 0
+check "hooks: one new file up" grep -qxF '  hooks: ↓0 ↑1 (0 of them replace a file on the hub)' <<<"$OUT"
+check "skills: one file down" grep -qxF '  skills: ↓1 ↑0' <<<"$OUT"
+check "agents: nothing to do" grep -qxF '  agents: nothing to do' <<<"$OUT"
+check "history: the hub's entry would come here" grep -qxF '  history.jsonl: 0 entries only here, 1 only on the hub' <<<"$OUT"
+check "closing line" grep -qxF 'writes on the hub: hooks ↑1 (0 replace a file there)' <<<"$OUT"
+checknot "no shared folder made on the hub" test -e "$HUB4/hooks" -o -e "$HUB4/agents" -o -e "$HUB4/plugins"
+checknot "no shared folder made here" test -e "$CR/skills" -o -e "$CR/agents" -o -e "$CR/plugins"
+checknot "no history file made here" test -e "$CR/history.jsonl"
+check "local tree unchanged" test "$E_PRE" = "$(treesum "$M")"
+check "hub tree unchanged" test "$H_PRE" = "$(treesum "$HUB4")"
 
 say ""
 say "════ RESULT: $PASS passed, $FAIL failed ════"

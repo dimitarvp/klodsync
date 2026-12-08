@@ -13,41 +13,152 @@ import (
 
 var sharedDirs = []string{"hooks", "skills", "agents", "plugins"}
 
-func buckets(cfg *config) error {
-	mkdir := "mkdir -p"
-	for _, dir := range sharedDirs {
-		mkdir += ` "$HUBROOT/` + dir + `"`
-	}
-	if _, err := hubScript(cfg, mkdir); err != nil {
-		return err
+// buckets syncs the shared folders and returns what it sends to the hub, one
+// item per folder that sends anything. A dry run creates no folder on either
+// side and reads a missing one as empty.
+func buckets(cfg *config) ([]string, error) {
+	hubHas := map[string]bool{}
+	if cfg.Dry {
+		out, err := hubScript(cfg, `for d in `+strings.Join(sharedDirs, " ")+`; do [ -d "$HUBROOT/$d" ] && echo "$d"; done; exit 0`)
+		if err != nil {
+			return nil, err
+		}
+		for _, dir := range strings.Fields(out) {
+			hubHas[dir] = true
+		}
+	} else {
+		mkdir := "mkdir -p"
+		for _, dir := range sharedDirs {
+			mkdir += ` "$HUBROOT/` + dir + `"`
+		}
+		if _, err := hubScript(cfg, mkdir); err != nil {
+			return nil, err
+		}
 	}
 	base := []string{"--exclude=*.bak*", "--exclude=.DS_Store", "--exclude=statusline.sh"}
 	pluginEx := []string{"--exclude=installed_plugins.json", "--exclude=known_marketplaces.json"}
+	hubWrites := make([]string, 0, len(sharedDirs))
 	for _, bucket := range sharedDirs {
 		src := filepath.Join(cfg.LRoot, bucket)
-		if err := os.MkdirAll(src, 0o750); err != nil {
-			return err
-		}
+		hubDir := hubArg(cfg) + "/" + bucket
 		ex := append([]string{}, base...)
 		if bucket == "plugins" {
 			ex = append(ex, pluginEx...)
 		}
-		// newest-per-file, both ways, never delete
-		for _, dir := range [][2]string{
-			{hubArg(cfg) + "/" + bucket, src},
-			{src, hubArg(cfg) + "/" + bucket},
-		} {
-			args := make([]string, 0, 2+len(ex)+2+2)
+		rsyncArgs := func(from, to string) []string {
+			args := make([]string, 0, 6+len(ex)+2+2)
 			args = append(args, "-au", "-r", "--no-perms", "-E")
+			if cfg.Dry {
+				args = append(args, "-n", "-i")
+			}
 			args = append(args, ex...)
 			args = append(args, rsyncE(cfg)...)
-			args = append(args, dir[0]+"/", dir[1]+"/")
-			if err := runCmd("rsync", args...); err != nil {
-				return fmt.Errorf("bucket %s: %w", bucket, err)
+			return append(args, from+"/", to+"/")
+		}
+		if cfg.Dry {
+			wouldTransfer := func(from, to string) ([]itemizedFile, error) {
+				cmd := exec.Command("rsync", rsyncArgs(from, to)...)
+				cmd.Stderr = os.Stderr
+				out, err := cmd.Output()
+				if err != nil {
+					return nil, fmt.Errorf("bucket %s: %w", bucket, err)
+				}
+				return itemizedFiles(string(out)), nil
+			}
+			var down, up []itemizedFile
+			var err error
+			if hubHas[bucket] {
+				if down, err = wouldTransfer(hubDir, src); err != nil {
+					return nil, err
+				}
+			}
+			if _, statErr := os.Stat(src); statErr == nil {
+				if up, err = wouldTransfer(src, hubDir); err != nil {
+					return nil, err
+				}
+			}
+			lines, hubWrite := bucketPreview(bucket, down, up)
+			for _, line := range lines {
+				fmt.Println("  " + line)
+			}
+			if hubWrite != "" {
+				hubWrites = append(hubWrites, hubWrite)
+			}
+			continue
+		}
+		if err := os.MkdirAll(src, 0o750); err != nil {
+			return nil, err
+		}
+		// newest-per-file, both ways, never delete
+		for _, dir := range [][2]string{{hubDir, src}, {src, hubDir}} {
+			if err := runCmd("rsync", rsyncArgs(dir[0], dir[1])...); err != nil {
+				return nil, fmt.Errorf("bucket %s: %w", bucket, err)
 			}
 		}
 	}
-	return nil
+	return hubWrites, nil
+}
+
+// itemizedFile is one regular file in rsync's --itemize-changes listing: its
+// path under the transfer root, and whether the receiver lacks it.
+type itemizedFile struct {
+	Path          string
+	NewOnReceiver bool
+}
+
+// itemizedFiles keeps the regular files a listing transfers, ">f" received and
+// "<f" sent; directories, symlinks, attribute-only lines and rsync's own
+// messages are left out.
+func itemizedFiles(listing string) []itemizedFile {
+	var files []itemizedFile
+	for _, line := range strings.Split(listing, "\n") {
+		code, path, ok := strings.Cut(line, " ")
+		if !ok || len(code) < 3 || (code[0] != '<' && code[0] != '>') || code[1] != 'f' {
+			continue
+		}
+		files = append(files, itemizedFile{Path: path, NewOnReceiver: strings.Trim(code[2:], "+") == ""})
+	}
+	return files
+}
+
+// bucketPreview words one shared folder's preview from the dry listings of
+// its two steps, hub to here first and here to hub second. The second step of
+// a real run finds every file the first one brought already in place, so a
+// file both listings name counts as coming down only. It returns the lines to
+// print and the folder's item for the hub's list, "" when it sends nothing.
+func bucketPreview(bucket string, down, up []itemizedFile) (lines []string, hubWrite string) {
+	comesDown := make(map[string]bool, len(down))
+	for _, f := range down {
+		comesDown[f.Path] = true
+	}
+	goesUp := 0
+	var replacedOnHub []string
+	for _, f := range up {
+		if comesDown[f.Path] {
+			continue
+		}
+		goesUp++
+		if !f.NewOnReceiver {
+			replacedOnHub = append(replacedOnHub, f.Path)
+		}
+	}
+	if len(down) == 0 && goesUp == 0 {
+		return []string{bucket + ": nothing to do"}, ""
+	}
+	countsLine := fmt.Sprintf("%s: ↓%d ↑%d", bucket, len(down), goesUp)
+	if goesUp == 0 {
+		return []string{countsLine}, ""
+	}
+	lines = []string{fmt.Sprintf("%s (%d of them replace a file on the hub)", countsLine, len(replacedOnHub))}
+	const namesShown = 10
+	for i, path := range replacedOnHub {
+		if i == namesShown {
+			lines = append(lines, fmt.Sprintf("    … and %d more", len(replacedOnHub)-namesShown))
+			break
+		}
+		lines = append(lines, "    "+path)
+	}
+	return lines, fmt.Sprintf("%s ↑%d (%d replace a file there)", bucket, goesUp, len(replacedOnHub))
 }
 
 func localCksum(path string) string {
@@ -70,8 +181,9 @@ func localCksum(path string) string {
 }
 
 // syncFile: single files, newest mtime wins, only when content differs.
-// Failures are reported but never abort the run (matches `|| true`).
-func syncFile(cfg *config, rel string) {
+// Failures are reported but never abort the run (matches `|| true`). It
+// returns rel when the file goes to the hub, else "".
+func syncFile(cfg *config, rel string) string {
 	lf := filepath.Join(cfg.LRoot, rel)
 	lsum := localCksum(lf)
 	hline, err := hubScript(cfg, `
@@ -82,43 +194,59 @@ if [ -f "$f" ]; then
 else echo "missing 0"; fi`)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  %s: hub probe failed, skipped (%v)\n", rel, err)
-		return
+		return ""
 	}
 	fields := strings.Fields(hline)
 	if len(fields) < 2 {
-		return
+		return ""
 	}
 	hsum, hmtS := fields[0], fields[len(fields)-1]
-	if lsum == hsum {
-		return
-	}
 	report := func(dir string) { fmt.Printf("  %s: %s\n", rel, dir) }
+	if lsum == hsum {
+		if cfg.Dry {
+			state := "same on both"
+			if lsum == "missing" {
+				state = "missing on both"
+			}
+			report(state)
+		}
+		return ""
+	}
+	pull, dir := false, ""
 	switch {
 	case lsum == "missing":
-		if rsyncOne(cfg, hubArg(cfg)+"/"+rel, lf) == nil {
-			report("← hub (missing here)")
-		}
+		pull, dir = true, "← hub (missing here)"
 	case hsum == "missing":
-		if rsyncOne(cfg, lf, hubArg(cfg)+"/"+rel) == nil {
-			report("→ hub (missing there)")
-		}
+		dir = "→ hub (missing there)"
 	default:
 		st, err := os.Stat(lf)
 		if err != nil {
-			return
+			return ""
 		}
 		var hmt int64
 		hmt, _ = strconv.ParseInt(strings.TrimSpace(hmtS), 10, 64) // unparsable hub mtime = 0: hub counts as older, we push (safe)
 		if st.ModTime().Unix() >= hmt {
-			if rsyncOne(cfg, lf, hubArg(cfg)+"/"+rel) == nil {
-				report("→ hub (newer here)")
-			}
+			dir = "→ hub (newer here)"
 		} else {
-			if rsyncOne(cfg, hubArg(cfg)+"/"+rel, lf) == nil {
-				report("← hub (newer there)")
-			}
+			pull, dir = true, "← hub (newer there)"
 		}
 	}
+	switch {
+	case cfg.Dry:
+		report(dir)
+	case pull:
+		if rsyncOne(cfg, hubArg(cfg)+"/"+rel, lf) == nil {
+			report(dir)
+		}
+	default:
+		if rsyncOne(cfg, lf, hubArg(cfg)+"/"+rel) == nil {
+			report(dir)
+		}
+	}
+	if pull {
+		return ""
+	}
+	return rel
 }
 
 const walkRewrite = `walk(if type == "string" and startswith($from) then $to + ltrimstr($from) else . end)`
@@ -139,11 +267,12 @@ func jqTo(out *bytes.Buffer, stdin []byte, args ...string) error {
 
 // pluginMetaSync compares plugin metadata AFTER normalizing $HOME prefixes
 // (each side keeps its own path format), newest mtime wins, receiver rewritten.
-func pluginMetaSync(cfg *config, rel string) {
+// It returns rel when the file goes to the hub, else "".
+func pluginMetaSync(cfg *config, rel string) string {
 	lf := filepath.Join(cfg.LRoot, rel)
 	hubRaw, err := hubScript(cfg, `cat "$HUBROOT/`+rel+`" 2>/dev/null || true`)
 	if err != nil {
-		return
+		return ""
 	}
 	var hubNorm bytes.Buffer
 	if strings.TrimSpace(hubRaw) != "" && cfg.HHome != cfg.LHome {
@@ -156,14 +285,21 @@ func pluginMetaSync(cfg *config, rel string) {
 	}
 	lData, lErr := os.ReadFile(lf)
 	hubMissing := strings.TrimSpace(hubNorm.String()) == ""
+	report := func(dir string) { fmt.Printf("  %s: %s\n", rel, dir) }
 	if lErr != nil && hubMissing {
-		return
+		if cfg.Dry {
+			report("missing on both")
+		}
+		return ""
 	}
 	// canonical-JSON equality (jq round-trips reformat; raw bytes always differ)
 	if lErr == nil && !hubMissing {
 		var lc, hc bytes.Buffer
 		if jqTo(&lc, lData, "-S", ".") == nil && jqTo(&hc, hubNorm.Bytes(), "-S", ".") == nil && bytes.Equal(lc.Bytes(), hc.Bytes()) {
-			return
+			if cfg.Dry {
+				report("same on both")
+			}
+			return ""
 		}
 	}
 	hubRewrite := func() {
@@ -178,87 +314,139 @@ jq --arg from "`+cfg.LHome+`" --arg to "`+cfg.HHome+`" \
   "walk(if type == \"string\" and startswith(\$from) then \$to + ltrimstr(\$from) else . end)" \
   "$f" > "$tmp" && [ -s "$tmp" ] && mv "$tmp" "$f" || rm -f "$tmp"`)
 	}
-	report := func(dir string) { fmt.Printf("  %s: %s\n", rel, dir) }
+	pull, dir := false, ""
 	switch {
 	case lErr != nil:
-		if err := os.MkdirAll(filepath.Dir(lf), 0o750); err == nil {
-			if os.WriteFile(lf, hubNorm.Bytes(), 0o600) == nil {
-				report("← hub (missing here)")
-			}
-		}
+		pull, dir = true, "← hub (missing here)"
 	case hubMissing:
-		if rsyncOne(cfg, lf, hubArg(cfg)+"/"+rel) == nil {
-			hubRewrite()
-			report("→ hub (missing there)")
-		}
+		dir = "→ hub (missing there)"
 	default:
 		st, err := os.Stat(lf)
 		if err != nil {
-			return
+			return ""
 		}
 		hmtS, err := hubScript(cfg, `f="$HUBROOT/`+rel+`"; stat -c %Y "$f" 2>/dev/null || stat -f %m "$f"`)
 		if err != nil {
-			return
+			return ""
 		}
 		var hmt int64
 		hmt, _ = strconv.ParseInt(strings.TrimSpace(hmtS), 10, 64) // unparsable hub mtime = 0: hub counts as older, we push (safe)
 		if st.ModTime().Unix() >= hmt {
-			if rsyncOne(cfg, lf, hubArg(cfg)+"/"+rel) == nil {
-				hubRewrite()
-				report("→ hub (newer here)")
-			}
+			dir = "→ hub (newer here)"
 		} else {
-			if os.WriteFile(lf, hubNorm.Bytes(), 0o600) == nil {
-				report("← hub (newer there)")
-			}
+			pull, dir = true, "← hub (newer there)"
 		}
 	}
+	switch {
+	case cfg.Dry:
+		report(dir)
+	case pull:
+		if os.MkdirAll(filepath.Dir(lf), 0o750) == nil && os.WriteFile(lf, hubNorm.Bytes(), 0o600) == nil {
+			report(dir)
+		}
+	default:
+		if rsyncOne(cfg, lf, hubArg(cfg)+"/"+rel) == nil {
+			hubRewrite()
+			report(dir)
+		}
+	}
+	if pull {
+		return ""
+	}
+	return rel
 }
 
-func historyUnion(cfg *config) error {
+// historyKey is what makes two prompt-history entries one entry.
+const historyKey = "[.timestamp, .display, .project]"
+
+// historyUnion merges the prompt history as a union and writes it only to a
+// side that lacks an entry the other holds. It returns what it adds to the
+// hub's file ("history.jsonl +N"), "" for nothing.
+func historyUnion(cfg *config) (string, error) {
 	histL := filepath.Join(cfg.LRoot, "history.jsonl")
 	hubRaw, err := hubScript(cfg, `cat "$HUBROOT/history.jsonl" 2>/dev/null || true`)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if _, err := os.Stat(histL); err != nil {
-		if err := os.WriteFile(histL, nil, 0o600); err != nil {
-			return err
+	if !cfg.Dry {
+		if _, err := os.Stat(histL); err != nil {
+			if err := os.WriteFile(histL, nil, 0o600); err != nil {
+				return "", err
+			}
 		}
 	}
+	report := func(state string) { fmt.Printf("  history.jsonl: %s\n", state) }
 	lData, _ := os.ReadFile(histL)
 	if bytes.Equal(lData, []byte(hubRaw)) {
-		return nil
+		if cfg.Dry {
+			report("same on both")
+		}
+		return "", nil
+	}
+	localFile := filepath.Join(cfg.Work, "local.history.jsonl")
+	if err := os.WriteFile(localFile, lData, 0o600); err != nil {
+		return "", err
 	}
 	hubFile := filepath.Join(cfg.Work, "hub.history.jsonl")
 	if err := os.WriteFile(hubFile, []byte(hubRaw), 0o600); err != nil {
-		return err
+		return "", err
+	}
+	// entries by key: how many only this side holds, how many only the hub
+	var countsOut bytes.Buffer
+	var onlyHere, onlyHub int
+	err = jqTo(&countsOut, nil, "-n", "-r", "--slurpfile", "here", localFile, "--slurpfile", "hub", hubFile,
+		`[($here[] | {k: `+historyKey+`, s: "here"}), ($hub[] | {k: `+historyKey+`, s: "hub"})]
+		| group_by(.k) | map([.[].s] | unique)
+		| "\(map(select(. == ["here"])) | length) \(map(select(. == ["hub"])) | length)"`)
+	if err == nil {
+		_, err = fmt.Sscan(countsOut.String(), &onlyHere, &onlyHub)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "  history.jsonl: merge failed, left both sides untouched")
+		return "", nil
+	}
+	hubWrite := ""
+	if onlyHere > 0 {
+		hubWrite = fmt.Sprintf("history.jsonl +%d", onlyHere)
+	}
+	if cfg.Dry {
+		if onlyHere == 0 && onlyHub == 0 {
+			report("same on both")
+		} else {
+			report(fmt.Sprintf("%d entries only here, %d only on the hub", onlyHere, onlyHub))
+		}
+		return hubWrite, nil
+	}
+	if onlyHere == 0 && onlyHub == 0 {
+		return "", nil
 	}
 	var merged bytes.Buffer
 	err = jqTo(&merged, nil, "-c", "-s",
-		"unique_by([.timestamp, .display, .project]) | sort_by(.timestamp) | .[]", histL, hubFile)
+		"unique_by("+historyKey+") | sort_by(.timestamp) | .[]", localFile, hubFile)
 	if err != nil || merged.Len() == 0 {
 		fmt.Fprintln(os.Stderr, "  history.jsonl: merge failed, left both sides untouched")
-		return nil
+		return "", nil
 	}
-	mergedFile := filepath.Join(cfg.Work, "history.merged")
-	if err := os.WriteFile(mergedFile, merged.Bytes(), 0o600); err != nil {
-		return err
-	}
-	if err := os.WriteFile(histL, merged.Bytes(), 0o600); err != nil {
-		return err
-	}
-	if cfg.Remote {
-		if err := rsyncOne(cfg, mergedFile, hubArg(cfg)+"/history.jsonl"); err != nil {
-			return err
-		}
-	} else {
-		if err := os.WriteFile(filepath.Join(cfg.HRoot, "history.jsonl"), merged.Bytes(), 0o600); err != nil {
-			return err
+	if onlyHub > 0 {
+		if err := os.WriteFile(histL, merged.Bytes(), 0o600); err != nil {
+			return "", err
 		}
 	}
-	fmt.Printf("  history.jsonl: merged (%d entries)\n", bytes.Count(merged.Bytes(), []byte("\n")))
-	return nil
+	if onlyHere > 0 {
+		if cfg.Remote {
+			mergedFile := filepath.Join(cfg.Work, "history.merged")
+			if err := os.WriteFile(mergedFile, merged.Bytes(), 0o600); err != nil {
+				return "", err
+			}
+			if err := rsyncOne(cfg, mergedFile, hubArg(cfg)+"/history.jsonl"); err != nil {
+				return "", err
+			}
+		} else if err := os.WriteFile(filepath.Join(cfg.HRoot, "history.jsonl"), merged.Bytes(), 0o600); err != nil {
+			return "", err
+		}
+	}
+	report(fmt.Sprintf("merged (%d entries; +%d here, +%d on the hub)", bytes.Count(merged.Bytes(), []byte("\n")), onlyHub, onlyHere))
+	return hubWrite, nil
 }
 
 // ── adopt ────────────────────────────────────────────────────────

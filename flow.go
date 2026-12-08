@@ -88,10 +88,30 @@ func sync(cfg *config, verb string) error {
 	}
 	fmt.Printf("plan: %d↑ %d↓ %d✗hub %d✗local\n", totPush, totPull, totDelH, totDelL)
 
+	if verb == "status" {
+		return nil
+	}
 	if cfg.Dry {
-		if verb == "run" {
-			fmt.Println("(dry-run: nothing changed)")
+		// the transfers, deletions and state file are skipped; every later
+		// step runs its own decision and reports instead of writing
+		fmt.Println("the rest of a real run:")
+		var hubWrites []string
+		if totPush > 0 {
+			hubWrites = append(hubWrites, fmt.Sprintf("%d project file(s)", totPush))
 		}
+		if totDelH > 0 {
+			hubWrites = append(hubWrites, fmt.Sprintf("%d deletion(s)", totDelH))
+		}
+		rest, err := syncOutsideProjects(cfg, p)
+		if err != nil {
+			return err
+		}
+		hubWrites = append(hubWrites, rest...)
+		if len(hubWrites) == 0 {
+			hubWrites = []string{"none"}
+		}
+		fmt.Printf("writes on the hub: %s\n", strings.Join(hubWrites, " · "))
+		fmt.Println("(dry-run: nothing changed)")
 		return nil
 	}
 
@@ -231,22 +251,7 @@ func sync(cfg *config, verb string) error {
 		return err
 	}
 
-	// ── ~/.claude.json per-project whitelist merge ───────────────
-	if err := mergeProjectEntries(cfg, p); err != nil {
-		return err
-	}
-
-	// ── shared config buckets + singletons ───────────────────────
-	if err := buckets(cfg); err != nil {
-		return err
-	}
-	syncFile(cfg, "CLAUDE.md")
-	syncFile(cfg, "settings.json")
-	syncFile(cfg, ".credentials.json") // Dimi 2026-08-26: LAN-only, creds included by his call
-	syncFile(cfg, "pstack-models.md")  // Dimi 2026-10-21: pstack's per-role model sheet travels with the plugin
-	pluginMetaSync(cfg, "plugins/installed_plugins.json")
-	pluginMetaSync(cfg, "plugins/known_marketplaces.json")
-	if err := historyUnion(cfg); err != nil {
+	if _, err := syncOutsideProjects(cfg, p); err != nil {
 		return err
 	}
 
@@ -256,6 +261,44 @@ func sync(cfg *config, verb string) error {
 	}
 	fmt.Printf("done in %ds.\n", int(time.Since(t0).Seconds()))
 	return nil
+}
+
+// syncOutsideProjects runs the steps that follow the project files, in the
+// real run's order, and returns what they write on the hub, one item each.
+// With cfg.Dry each step takes the same decision and reports it instead.
+func syncOutsideProjects(cfg *config, p *plan) ([]string, error) {
+	var hubWrites []string
+	addHubWrite := func(hubWrite string) {
+		if hubWrite != "" {
+			hubWrites = append(hubWrites, hubWrite)
+		}
+	}
+
+	// ── ~/.claude.json per-project whitelist merge ───────────────
+	hubWrite, err := mergeProjectEntries(cfg, p)
+	if err != nil {
+		return nil, err
+	}
+	addHubWrite(hubWrite)
+
+	// ── shared config buckets + singletons ───────────────────────
+	folderWrites, err := buckets(cfg)
+	if err != nil {
+		return nil, err
+	}
+	hubWrites = append(hubWrites, folderWrites...)
+	addHubWrite(syncFile(cfg, "CLAUDE.md"))
+	addHubWrite(syncFile(cfg, "settings.json"))
+	addHubWrite(syncFile(cfg, ".credentials.json")) // Dimi 2026-08-26: LAN-only, creds included by his call
+	addHubWrite(syncFile(cfg, "pstack-models.md"))  // Dimi 2026-10-21: pstack's per-role model sheet travels with the plugin
+	addHubWrite(pluginMetaSync(cfg, "plugins/installed_plugins.json"))
+	addHubWrite(pluginMetaSync(cfg, "plugins/known_marketplaces.json"))
+	hubWrite, err = historyUnion(cfg)
+	if err != nil {
+		return nil, err
+	}
+	addHubWrite(hubWrite)
+	return hubWrites, nil
 }
 
 func sidSets(p *plan) (push, pull, delH, delL map[string]bool) {
@@ -405,10 +448,12 @@ type entryEdit struct {
 	Entry   json.RawMessage `json:"entry"`
 }
 
-func mergeProjectEntries(cfg *config, p *plan) error {
+// mergeProjectEntries returns what it writes into the hub's .claude.json, ""
+// for nothing.
+func mergeProjectEntries(cfg *config, p *plan) (string, error) {
 	hubJSON, err := hubScript(cfg, `cat "$HUBJSON" 2>/dev/null || echo "{}"`)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if strings.TrimSpace(hubJSON) == "" {
 		hubJSON = "{}"
@@ -493,19 +538,32 @@ func mergeProjectEntries(cfg *config, p *plan) error {
 
 	const reduceProg = `reduce $edits[0][] as $e (.; .projects[$e.dest_key] = ((.projects[$e.dest_key] // {}) + $e.entry))`
 
+	hubWrite := ""
+	if len(hubEdits) > 0 {
+		hubWrite = fmt.Sprintf(".claude.json %d project entr(y/ies)", len(hubEdits))
+	}
+	if cfg.Dry {
+		if len(localEdits) > 0 {
+			fmt.Printf("  .claude.json: %d project entr(y/ies) would be updated locally\n", len(localEdits))
+		}
+		if len(hubEdits) > 0 {
+			fmt.Printf("  .claude.json: %d project entr(y/ies) would be updated on hub\n", len(hubEdits))
+		}
+		return hubWrite, nil
+	}
 	if len(localEdits) > 0 {
 		if _, err := os.Stat(cfg.LJSON); err == nil {
 			ej, _ := json.Marshal(localEdits)
 			edFile := filepath.Join(cfg.Work, "local_edits.json")
 			if err := os.WriteFile(edFile, ej, 0o600); err != nil {
-				return err
+				return "", err
 			}
 			tmp := filepath.Join(cfg.Work, "lj.new")
 			if err := jqFile2(cfg.LJSON, tmp, reduceProg, "--slurpfile", "edits", edFile); err != nil {
-				return err
+				return "", err
 			}
 			if err := os.Rename(tmp, cfg.LJSON); err != nil {
-				return err
+				return "", err
 			}
 		}
 		fmt.Printf("  .claude.json: %d project entr(y/ies) updated locally\n", len(localEdits))
@@ -514,16 +572,16 @@ func mergeProjectEntries(cfg *config, p *plan) error {
 		ej, _ := json.Marshal(hubEdits)
 		edFile := filepath.Join(cfg.Work, "hub_edits.json")
 		if err := os.WriteFile(edFile, ej, 0o600); err != nil {
-			return err
+			return "", err
 		}
 		if cfg.Remote {
 			htmp, err := hubScript(cfg, "mktemp")
 			if err != nil {
-				return err
+				return "", err
 			}
 			htmp = strings.TrimSpace(htmp)
 			if err := rsyncOne(cfg, edFile, cfg.HHost+":"+htmp); err != nil {
-				return err
+				return "", err
 			}
 			script := `
 [ -f "$HUBJSON" ] || exit 0
@@ -533,18 +591,18 @@ jq --slurpfile edits "` + htmp + `" \
   "$HUBJSON" > "$tmp" && [ -s "$tmp" ] && mv "$tmp" "$HUBJSON" || rm -f "$tmp"
 rm -f "` + htmp + `"`
 			if _, err := hubScript(cfg, script); err != nil {
-				return err
+				return "", err
 			}
 		} else if _, err := os.Stat(cfg.HJSON); err == nil {
 			tmp := filepath.Join(cfg.Work, "hj.new")
 			if err := jqFile2(cfg.HJSON, tmp, reduceProg, "--slurpfile", "edits", edFile); err != nil {
-				return err
+				return "", err
 			}
 			if err := os.Rename(tmp, cfg.HJSON); err != nil {
-				return err
+				return "", err
 			}
 		}
 		fmt.Printf("  .claude.json: %d project entr(y/ies) updated on hub\n", len(hubEdits))
 	}
-	return nil
+	return hubWrite, nil
 }
