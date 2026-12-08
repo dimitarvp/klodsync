@@ -102,7 +102,7 @@ func sync(cfg *config, verb string) error {
 		if totDelH > 0 {
 			hubWrites = append(hubWrites, fmt.Sprintf("%d deletion(s)", totDelH))
 		}
-		rest, err := syncOutsideProjects(cfg, p)
+		rest, err := syncOutsideProjects(cfg, p, !hadBase)
 		if err != nil {
 			return err
 		}
@@ -251,7 +251,7 @@ func sync(cfg *config, verb string) error {
 		return err
 	}
 
-	if _, err := syncOutsideProjects(cfg, p); err != nil {
+	if _, err := syncOutsideProjects(cfg, p, !hadBase); err != nil {
 		return err
 	}
 
@@ -266,7 +266,7 @@ func sync(cfg *config, verb string) error {
 // syncOutsideProjects runs the steps that follow the project files, in the
 // real run's order, and returns what they write on the hub, one item each.
 // With cfg.Dry each step takes the same decision and reports it instead.
-func syncOutsideProjects(cfg *config, p *plan) ([]string, error) {
+func syncOutsideProjects(cfg *config, p *plan, firstSync bool) ([]string, error) {
 	var hubWrites []string
 	addHubWrite := func(hubWrite string) {
 		if hubWrite != "" {
@@ -287,12 +287,12 @@ func syncOutsideProjects(cfg *config, p *plan) ([]string, error) {
 		return nil, err
 	}
 	hubWrites = append(hubWrites, folderWrites...)
-	addHubWrite(syncFile(cfg, "CLAUDE.md"))
-	addHubWrite(syncFile(cfg, "settings.json"))
-	addHubWrite(syncFile(cfg, ".credentials.json")) // Dimi 2026-08-26: LAN-only, creds included by his call
-	addHubWrite(syncFile(cfg, "pstack-models.md"))  // Dimi 2026-10-21: pstack's per-role model sheet travels with the plugin
-	addHubWrite(pluginMetaSync(cfg, "plugins/installed_plugins.json"))
-	addHubWrite(pluginMetaSync(cfg, "plugins/known_marketplaces.json"))
+	addHubWrite(syncFile(cfg, "CLAUDE.md", firstSync))
+	addHubWrite(syncFile(cfg, "settings.json", firstSync))
+	addHubWrite(syncFile(cfg, ".credentials.json", firstSync)) // Dimi 2026-08-26: LAN-only, creds included by his call
+	addHubWrite(syncFile(cfg, "pstack-models.md", firstSync))  // Dimi 2026-10-21: pstack's per-role model sheet travels with the plugin
+	addHubWrite(pluginMetaSync(cfg, "plugins/installed_plugins.json", firstSync))
+	addHubWrite(pluginMetaSync(cfg, "plugins/known_marketplaces.json", firstSync))
 	hubWrite, err = historyUnion(cfg)
 	if err != nil {
 		return nil, err

@@ -558,6 +558,46 @@ checknot "no history file made here" test -e "$CR/history.jsonl"
 check "local tree unchanged" test "$E_PRE" = "$(treesum "$M")"
 check "hub tree unchanged" test "$H_PRE" = "$(treesum "$HUB4")"
 
+# ══ T27: a machine's first sync with a hub: the hub's single files win ══
+say "── T27 first sync: the hub's file wins both ways; with a state file the newer one wins"
+HUB3="$TESTROOT/hub3"
+mkdir -p "$HUB3/projects" "$HUB3/plugins"
+echo '{"oauthAccount":{"who":"hub3"},"userID":"u-hub3","projects":{}}' >"$HUB3.json"
+echo '# hub3' >"$HUB3/CLAUDE.md"
+echo '{"model":"hub3"}' >"$HUB3/settings.json"
+echo '{"plugins":{"h":[{"installPath":"/Users/dimi/claude-stub/plugins/cache/h"}]}}' >"$HUB3/plugins/installed_plugins.json"
+touch -d '2026-09-01 10:00' "$HUB3/CLAUDE.md" "$HUB3/plugins/installed_plugins.json" # older than here
+touch -d '2026-09-03 10:00' "$HUB3/settings.json"                                    # newer than here
+fresh F
+mkdir -p "$CR/plugins"
+echo '# F' >"$CR/CLAUDE.md"
+echo '{"model":"F"}' >"$CR/settings.json"
+echo '{"plugins":{"f":[{"installPath":"/home/dimi/claude-stub/plugins/cache/f"}]}}' >"$CR/plugins/installed_plugins.json"
+touch -d '2026-09-02 10:00' "$CR/CLAUDE.md" "$CR/settings.json" "$CR/plugins/installed_plugins.json"
+# the same trees once more, this machine holding a state file for that copy of the hub
+cp -a "$M" "$TESTROOT/G"
+cp -a "$HUB3" "$TESTROOT/hub3b"
+cp -a "$HUB3.json" "$TESTROOT/hub3b.json"
+mkdir -p "$TESTROOT/G/claude/.claude-sync"
+: >"$TESTROOT/G/claude/.claude-sync/base.$(printf ':%s\n' "$TESTROOT/hub3b" | cksum | cut -d' ' -f1).tsv"
+OUT="$(run_on "$M" "$HUB3" run --dry-run 2>&1)"
+check "dry run shows the first-sync rule" grep -qxF "  CLAUDE.md: ← hub (first sync: the hub's wins)" <<<"$OUT"
+check "dry run: nothing goes up" grep -qxF 'writes on the hub: none' <<<"$OUT"
+OUT="$(run_on "$M" "$HUB3" run 2>&1)"
+check "real run names the rule" grep -qxF "  settings.json: ← hub (first sync: the hub's wins)" <<<"$OUT"
+check "older hub CLAUDE.md won here" grep -qx '# hub3' "$CR/CLAUDE.md"
+check "hub CLAUDE.md kept" grep -qx '# hub3' "$HUB3/CLAUDE.md"
+check "newer hub settings won here" jq -e '.model == "hub3"' "$CR/settings.json"
+check "hub settings kept" jq -e '.model == "hub3"' "$HUB3/settings.json"
+check "older hub plugin record won here, under this machine's home" \
+	jq -e '.plugins.h[0].installPath == "/home/dimi/claude-stub/plugins/cache/h"' "$CR/plugins/installed_plugins.json"
+check "hub plugin record kept" jq -e '.plugins | has("h") and (has("f") | not)' "$HUB3/plugins/installed_plugins.json"
+OUT="$(run_on "$TESTROOT/G" "$TESTROOT/hub3b" run 2>&1)"
+check "with a state file: the newer CLAUDE.md here went up" grep -qx '# F' "$TESTROOT/hub3b/CLAUDE.md"
+check "with a state file: the newer hub settings came down" jq -e '.model == "hub3"' "$TESTROOT/G/claude/settings.json"
+check "with a state file: the newer plugin record here went up" \
+	jq -e '.plugins.f[0].installPath == "/Users/dimi/claude-stub/plugins/cache/f"' "$TESTROOT/hub3b/plugins/installed_plugins.json"
+
 say ""
 say "════ RESULT: $PASS passed, $FAIL failed ════"
 say "(fixtures in $TESTROOT — removed on success)"

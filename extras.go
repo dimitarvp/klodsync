@@ -180,10 +180,11 @@ func localCksum(path string) string {
 	return fields[0] + ":" + fields[1]
 }
 
-// syncFile: single files, newest mtime wins, only when content differs.
-// Failures are reported but never abort the run (matches `|| true`). It
-// returns rel when the file goes to the hub, else "".
-func syncFile(cfg *config, rel string) string {
+// syncFile: single files, newest mtime wins, only when content differs; on a
+// machine's first sync with the hub (firstSync) the hub's copy wins. Failures
+// are reported but never abort the run (matches `|| true`). It returns rel
+// when the file goes to the hub, else "".
+func syncFile(cfg *config, rel string, firstSync bool) string {
 	lf := filepath.Join(cfg.LRoot, rel)
 	lsum := localCksum(lf)
 	hline, err := hubScript(cfg, `
@@ -218,6 +219,8 @@ else echo "missing 0"; fi`)
 		pull, dir = true, "← hub (missing here)"
 	case hsum == "missing":
 		dir = "→ hub (missing there)"
+	case firstSync:
+		pull, dir = true, "← hub (first sync: the hub's wins)"
 	default:
 		st, err := os.Stat(lf)
 		if err != nil {
@@ -266,9 +269,10 @@ func jqTo(out *bytes.Buffer, stdin []byte, args ...string) error {
 }
 
 // pluginMetaSync compares plugin metadata AFTER normalizing $HOME prefixes
-// (each side keeps its own path format), newest mtime wins, receiver rewritten.
-// It returns rel when the file goes to the hub, else "".
-func pluginMetaSync(cfg *config, rel string) string {
+// (each side keeps its own path format), newest mtime wins, receiver rewritten;
+// on a machine's first sync with the hub (firstSync) the hub's copy wins. It
+// returns rel when the file goes to the hub, else "".
+func pluginMetaSync(cfg *config, rel string, firstSync bool) string {
 	lf := filepath.Join(cfg.LRoot, rel)
 	hubRaw, err := hubScript(cfg, `cat "$HUBROOT/`+rel+`" 2>/dev/null || true`)
 	if err != nil {
@@ -320,6 +324,8 @@ jq --arg from "`+cfg.LHome+`" --arg to "`+cfg.HHome+`" \
 		pull, dir = true, "← hub (missing here)"
 	case hubMissing:
 		dir = "→ hub (missing there)"
+	case firstSync:
+		pull, dir = true, "← hub (first sync: the hub's wins)"
 	default:
 		st, err := os.Stat(lf)
 		if err != nil {
