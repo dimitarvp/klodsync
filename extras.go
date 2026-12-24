@@ -36,7 +36,8 @@ func buckets(cfg *config) ([]string, error) {
 		}
 	}
 	base := []string{"--exclude=*.bak*", "--exclude=.DS_Store", "--exclude=statusline.sh"}
-	pluginEx := []string{"--exclude=installed_plugins.json", "--exclude=known_marketplaces.json"}
+	// .trash/ is where Claude Code moves the old version of a replaced plugin
+	pluginEx := []string{"--exclude=installed_plugins.json", "--exclude=known_marketplaces.json", "--exclude=.trash/"}
 	hubWrites := make([]string, 0, len(sharedDirs))
 	for _, bucket := range sharedDirs {
 		src := filepath.Join(cfg.LRoot, bucket)

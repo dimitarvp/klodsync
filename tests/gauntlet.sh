@@ -598,6 +598,35 @@ check "with a state file: the newer hub settings came down" jq -e '.model == "hu
 check "with a state file: the newer plugin record here went up" \
 	jq -e '.plugins.f[0].installPath == "/Users/dimi/claude-stub/plugins/cache/f"' "$TESTROOT/hub3b/plugins/installed_plugins.json"
 
+# ══ T28: a .trash folder inside plugins never travels ══
+say "── T28 plugins: a .trash folder stays where it is, at any depth, both ways"
+HUB5="$TESTROOT/hub5"
+mkdir -p "$HUB5/projects" "$HUB5/plugins/.trash/old-hub" "$HUB5/plugins/p"
+echo '{"oauthAccount":{"who":"hub5"},"userID":"u-hub5","projects":{}}' >"$HUB5.json"
+echo t >"$HUB5/plugins/.trash/old-hub/f.txt"
+echo n >"$HUB5/plugins/new-hub.txt"
+fresh H
+mkdir -p "$CR/plugins/.trash/old-here" "$CR/plugins/cache/x/.trash" "$CR/plugins/p"
+echo t >"$CR/plugins/.trash/old-here/f.txt"
+echo t >"$CR/plugins/cache/x/.trash/y"
+echo n >"$CR/plugins/cache/x/new-here.txt"
+# on both sides, newer here: a normal file and one in the trash folder
+echo v1 | tee "$HUB5/plugins/p/a.txt" >"$HUB5/plugins/.trash/both.txt"
+echo v2-here | tee "$CR/plugins/p/a.txt" >"$CR/plugins/.trash/both.txt"
+touch -d '2026-09-01 10:00' "$HUB5/plugins/p/a.txt" "$HUB5/plugins/.trash/both.txt"
+touch -d '2026-09-02 10:00' "$CR/plugins/p/a.txt" "$CR/plugins/.trash/both.txt"
+run_on "$M" "$HUB5" status >/dev/null 2>&1 # status creates the lock file a later run uses
+M_PRE="$(treesum "$M")"
+H_PRE="$(treesum "$HUB5")"
+OUT="$(run_on "$M" "$HUB5" run --dry-run 2>&1)"
+check "dry run counts the normal files only" grep -qxF '  plugins: ↓1 ↑2 (1 of them replace a file on the hub)' <<<"$OUT"
+checknot "dry run names no .trash file" grep -qF '.trash' <<<"$OUT"
+check "dry run: both trees unchanged" test "$M_PRE" = "$(treesum "$M")" -a "$H_PRE" = "$(treesum "$HUB5")"
+run_on "$M" "$HUB5" run >/dev/null 2>&1
+check "new file here reached the hub, .trash did not" test -f "$HUB5/plugins/cache/x/new-here.txt" -a ! -e "$HUB5/plugins/.trash/old-here"
+check "new hub file came down, .trash did not" test -f "$CR/plugins/new-hub.txt" -a ! -e "$CR/plugins/.trash/old-hub"
+check "a deeper .trash stays here only" test -f "$CR/plugins/cache/x/.trash/y" -a ! -e "$HUB5/plugins/cache/x/.trash"
+
 say ""
 say "════ RESULT: $PASS passed, $FAIL failed ════"
 say "(fixtures in $TESTROOT — removed on success)"

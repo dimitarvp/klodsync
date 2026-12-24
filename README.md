@@ -41,7 +41,8 @@ interrupted run leaves nothing to clean up.
 The `.claude.json` per-project entries (trust, permissions, MCP servers,
 last session) move with their project. Prompt history merges as a union.
 Hooks, skills, agents, and plugin files sync newest-per-file; a file
-deleted on one machine comes back from the others. The single files
+deleted on one machine comes back from the others. A `.trash` folder
+anywhere in `plugins` (replaced versions) never travels. The single files
 (`CLAUDE.md`, `settings.json`, `.credentials.json`, `pstack-models.md`) and
 the two plugin record files go whole to the side with the older copy; on a
 machine's first sync with a hub the hub's copy wins instead. The prompt
@@ -74,7 +75,7 @@ go install github.com/dimitarvp/klodsync@latest
 `go test ./...` covers the per-file decision engine and the transcript
 parsing edge cases (timestamp-less final lines, >64KB lines).
 
-`tests/gauntlet.sh` is the behavior suite: 160 checks across 27 scenarios
+`tests/gauntlet.sh` is the behavior suite: 166 checks across 28 scenarios
 (stale machines, divergence, deletions, adopt, localize, live sessions) run against
 synthetic machines in a temp dir — no ssh, no real `~/.claude`. It builds
 the current source by default; `CS=/path/to/tool` tests any other
