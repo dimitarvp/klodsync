@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -17,11 +18,9 @@ var sidRe = regexp.MustCompile(`^([0-9a-fA-F-]{36})\.jsonl$`)
 
 const satRoots = "file-history tasks session-env"
 
-func sync(cfg *config, verb string) error {
-	t0 := time.Now()
-	fmt.Println("klodsync: scanning both sides...")
-
-	// both manifests concurrently: hub via the embedded perl, local natively
+// scanBoth reads both manifests concurrently: the hub's via the embedded perl,
+// the local one natively.
+func scanBoth(cfg *config) (local, hub *manifest, err error) {
 	type res struct {
 		m   *manifest
 		err error
@@ -35,15 +34,21 @@ func sync(cfg *config, verb string) error {
 		}
 		hubCh <- res{parseManifest(out), nil}
 	}()
-	local, err := scanLocal(cfg.LRoot)
+	local, err = scanLocal(cfg.LRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	hr := <-hubCh
+	return local, hr.m, hr.err
+}
+
+func sync(cfg *config, verb string) error {
+	t0 := time.Now()
+	fmt.Println("klodsync: scanning both sides...")
+	local, hub, err := scanBoth(cfg)
 	if err != nil {
 		return err
 	}
-	hr := <-hubCh
-	if hr.err != nil {
-		return hr.err
-	}
-	hub := hr.m
 	base, hadBase := readBase(cfg.BaseFile)
 	fmt.Printf("  scan: %ds (local %d entries, hub %d)\n", int(time.Since(t0).Seconds()), local.Lines, hub.Lines)
 
@@ -214,6 +219,11 @@ func sync(cfg *config, verb string) error {
 		}
 	}
 	fmt.Printf("  transfer: %ds (%d↑ %d↓)\n", int(time.Since(t1).Seconds()), totPush, totPull)
+	if totPush+totPull > 0 {
+		if err := checkArrivals(cfg, p, base, pushSids, pullSids); err != nil {
+			return err
+		}
+	}
 
 	// ── deletions (validated relpaths only; fail closed) ─────────
 	var delHub, delLocal []string
@@ -298,7 +308,47 @@ func syncOutsideProjects(cfg *config, p *plan, firstSync bool) ([]string, error)
 		return nil, err
 	}
 	addHubWrite(hubWrite)
+	if len(cfg.Vanished) > 0 { // the last rsync of many files is behind us: one line for the whole run
+		fmt.Println(vanishedLine(cfg.Vanished))
+	}
 	return hubWrites, nil
+}
+
+// checkArrivals scans both sides again after the transfers, because rsync
+// skips a listed name that is gone without a word. It corrects the record and
+// adds to cfg.Vanished what is gone at its source and did not arrive: project
+// files, and session folders that the receiver does not have either.
+func checkArrivals(cfg *config, p *plan, base map[string]map[string]string, pushSids, pullSids map[string]bool) error {
+	local, hub, err := scanBoth(cfg)
+	if err != nil {
+		return err
+	}
+	goneHere, goneOnHub := p.recordOnlyArrived(local, hub, base)
+	for _, satroot := range strings.Fields(satRoots) {
+		onNeither := func(sid string) bool { return !local.Sids[satroot][sid] && !hub.Sids[satroot][sid] }
+		for sid := range pushSids {
+			if p.LSids[satroot][sid] && onNeither(sid) {
+				goneHere = append(goneHere, satroot+"/"+sid)
+			}
+		}
+		for sid := range pullSids {
+			if p.HSids[satroot][sid] && onNeither(sid) {
+				goneOnHub = append(goneOnHub, satroot+"/"+sid)
+			}
+		}
+	}
+	note := func(root string, rels []string) {
+		sort.Strings(rels)
+		for _, r := range rels {
+			// rsync has named a file that it lost after its list
+			if name := filepath.Join(root, r); !slices.Contains(cfg.Vanished, name) {
+				cfg.Vanished = append(cfg.Vanished, name)
+			}
+		}
+	}
+	note(cfg.HRoot, goneOnHub)
+	note(cfg.LRoot, goneHere)
+	return nil
 }
 
 func sidSets(p *plan) (push, pull, delH, delL map[string]bool) {

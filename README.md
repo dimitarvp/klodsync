@@ -36,7 +36,10 @@ list after the last fully successful run. No state means no deletions — the
 run degrades to a pure merge. A file deleted on one side but modified on the
 other survives. Live-process lock files never travel. One run at a time per
 machine, held by a kernel file lock (flock) that dies with the process; an
-interrupted run leaves nothing to clean up.
+interrupted run leaves nothing to clean up. A source file that vanishes
+between the scan and its transfer does not fail the run: the other files are
+transferred, the run names the vanished one, and the state file, written after
+a second scan of both sides, does not record it as synced.
 
 The `.claude.json` per-project entries (trust, permissions, MCP servers,
 last session) move with their project. Prompt history merges as a union.
@@ -62,7 +65,8 @@ exists under both names.
 ## Requirements
 
 Local machine: ssh, rsync, jq, perl, cksum. Hub: stock sh, perl, jq, rsync —
-nothing to install; the scanner ships as perl over the ssh connection.
+nothing to install; the scanner ships as perl over the ssh connection. rsync
+must know `--ignore-missing-args` (3.1 or newer) on both sides.
 
 ## Install
 
@@ -72,8 +76,9 @@ go install github.com/dimitarvp/klodsync@latest
 
 ## Tests
 
-`go test ./...` covers the per-file decision engine and the transcript
-parsing edge cases (timestamp-less final lines, >64KB lines).
+`go test ./...` covers the per-file decision engine, the transcript
+parsing edge cases (timestamp-less final lines, >64KB lines), and runs in
+which source files vanish (these need rsync, perl and cksum).
 
 `tests/gauntlet.sh` is the behavior suite: 166 checks across 28 scenarios
 (stale machines, divergence, deletions, adopt, localize, live sessions) run against

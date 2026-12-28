@@ -57,6 +57,8 @@ type config struct {
 	BaseFile string
 	LockFile string
 	SSHOpts  []string
+
+	Vanished []string // full paths of source files that went away before their transfer
 }
 
 func envOr(key, def string) string {

@@ -473,6 +473,57 @@ func readBase(path string) (map[string]map[string]string, bool) {
 	return base, true
 }
 
+// recordOnlyArrived corrects the agreed state after the transfers; local and
+// hub are scans made after them. The plan sets the winning timestamp of every
+// file before anything moves. A planned file arrived when its receiver now
+// holds a copy at least that new. For one that did not, the sides agreed on
+// nothing: its record goes back to what the last run left (base), or to none.
+// With the planned timestamp the next run would take the missing source for a
+// deletion and delete the copy that is left. It returns the files that did not
+// arrive because their source is gone, as paths under each side's root.
+func (p *plan) recordOnlyArrived(local, hub *manifest, base map[string]map[string]string) (goneHere, goneOnHub []string) {
+	type at struct{ dir, rel string }
+	index := func(m *manifest) map[at]string {
+		ts := make(map[at]string, len(m.Files))
+		for i := range m.Files {
+			ts[at{m.Files[i].Proj, m.Files[i].Rel}] = m.Files[i].TS
+		}
+		return ts
+	}
+	setOf := func(rels []string) map[string]bool {
+		set := make(map[string]bool, len(rels))
+		for _, r := range rels {
+			set[r] = true
+		}
+		return set
+	}
+	here, onHub := index(local), index(hub)
+	for i := range p.Projects {
+		pp := &p.Projects[i]
+		pulled, pushed := setOf(pp.Pull), setOf(pp.Push)
+		agreed := make([]relTS, 0, len(pp.Final))
+		for _, f := range pp.Final {
+			hereTS, hubTS := here[at{pp.LDir, f.Rel}], onHub[at{pp.HDir, f.Rel}]
+			missedHere := pulled[f.Rel] && hereTS < f.TS
+			missedOnHub := pushed[f.Rel] && hubTS < f.TS
+			if missedHere && hubTS == "" {
+				goneOnHub = append(goneOnHub, "projects/"+pp.HDir+"/"+f.Rel)
+			}
+			if missedOnHub && hereTS == "" {
+				goneHere = append(goneHere, "projects/"+pp.LDir+"/"+f.Rel)
+			}
+			if missedHere || missedOnHub {
+				f.TS = base[pp.Canon][f.Rel]
+			}
+			if f.TS != "" {
+				agreed = append(agreed, f)
+			}
+		}
+		pp.Final = agreed
+	}
+	return goneHere, goneOnHub
+}
+
 func writeBase(path string, p *plan) error {
 	var b strings.Builder
 	for i := range p.Projects {

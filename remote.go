@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,14 +82,57 @@ func runCmd(name string, args ...string) error {
 	return cmd.Run()
 }
 
+// vanishedRe matches rsync's line about a source file that was in its file
+// list and is gone when its turn comes.
+var vanishedRe = regexp.MustCompile(`(?m)^(?:file|directory) has vanished: "(.*)"`)
+
+// rsyncMany runs an rsync of many files, a list or a whole folder. Sessions
+// are live, so a source file may vanish between rsync's file list and its
+// transfer: rsync then transfers all the others and ends with code 24. That is
+// no failure here; the names go to cfg.Vanished. Any other code is one, and so
+// is a 24 that names no file.
+func rsyncMany(cfg *config, stdout io.Writer, args ...string) error {
+	const someVanished = 24
+	var errb bytes.Buffer
+	cmd := exec.Command("rsync", args...)
+	cmd.Stdout = stdout
+	cmd.Stderr = io.MultiWriter(os.Stderr, &errb)
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != someVanished {
+		return err
+	}
+	named := vanishedRe.FindAllStringSubmatch(errb.String(), -1)
+	if len(named) == 0 {
+		return fmt.Errorf("rsync says that files vanished but names none: %w", err)
+	}
+	for _, m := range named {
+		cfg.Vanished = append(cfg.Vanished, m[1])
+	}
+	return nil
+}
+
+// vanishedLine words the run's one line about vanished source files.
+func vanishedLine(names []string) string {
+	const namesShown = 3
+	line := fmt.Sprintf("  vanished: %d source file(s) went away before their transfer: %s",
+		len(names), strings.Join(names[:min(namesShown, len(names))], ", "))
+	if len(names) > namesShown {
+		line += fmt.Sprintf(", … and %d more", len(names)-namesShown)
+	}
+	return line
+}
+
 // rsyncFiles transfers the relpaths in list (one per line) from src root to
 // dst root. Locks and .DS_Store never travel, matching the manifests. Only the
 // executable bit travels (--no-perms -E): a symlink is 777 on Linux by the
 // kernel's rule and 755 on macOS, and copying that mode onto a Linux symlink
-// fails with rsync exit 23.
+// fails with rsync exit 23. A listed name that is gone before rsync builds its
+// file list is skipped without a word (--ignore-missing-args): the caller
+// checks what arrived.
 func rsyncFiles(cfg *config, listPath, src, dst string) error {
-	args := append([]string{"-a", "-r", "--no-perms", "-E", "--exclude=.DS_Store", "--exclude=*.lock", "--files-from=" + listPath}, rsyncE(cfg)...)
-	return runCmd("rsync", append(args, src+"/", dst+"/")...)
+	args := append([]string{"-a", "-r", "--no-perms", "-E", "--ignore-missing-args", "--exclude=.DS_Store", "--exclude=*.lock", "--files-from=" + listPath}, rsyncE(cfg)...)
+	return rsyncMany(cfg, os.Stdout, append(args, src+"/", dst+"/")...)
 }
 
 func rsyncOne(cfg *config, src, dst string) error {

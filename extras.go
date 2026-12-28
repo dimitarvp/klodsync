@@ -58,13 +58,11 @@ func buckets(cfg *config) ([]string, error) {
 		}
 		if cfg.Dry {
 			wouldTransfer := func(from, to string) ([]itemizedFile, error) {
-				cmd := exec.Command("rsync", rsyncArgs(from, to)...)
-				cmd.Stderr = os.Stderr
-				out, err := cmd.Output()
-				if err != nil {
+				var out bytes.Buffer
+				if err := rsyncMany(cfg, &out, rsyncArgs(from, to)...); err != nil {
 					return nil, fmt.Errorf("bucket %s: %w", bucket, err)
 				}
-				return itemizedFiles(string(out)), nil
+				return itemizedFiles(out.String()), nil
 			}
 			var down, up []itemizedFile
 			var err error
@@ -92,7 +90,7 @@ func buckets(cfg *config) ([]string, error) {
 		}
 		// newest-per-file, both ways, never delete
 		for _, dir := range [][2]string{{hubDir, src}, {src, hubDir}} {
-			if err := runCmd("rsync", rsyncArgs(dir[0], dir[1])...); err != nil {
+			if err := rsyncMany(cfg, os.Stdout, rsyncArgs(dir[0], dir[1])...); err != nil {
 				return nil, fmt.Errorf("bucket %s: %w", bucket, err)
 			}
 		}
